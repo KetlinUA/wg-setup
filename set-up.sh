@@ -15,6 +15,28 @@ BLUE='\033[0;34m'
 RED='\033[0;31m'
 NC='\033[0m'
 
+# Функция получения публичного IP-адреса
+get_public_ip() {
+    local ip=""
+    for url in "https://amazonaws.com" "https://ipify.org" "https://ifconfig.me"; do
+        ip=$(curl -fsSL --max-time 3 "$url" 2>/dev/null | tr -d "[:space:]")
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    hostname -I | awk "{print \$1}"
+}
+
+# Функция определения и выбора выходного сетевого интерфейса
+select_network_interface() {
+    local main_if=$(ip route show default | awk "/default/ {print \$5; exit}")
+    local all_ifs=$(ip -o link show | awk -F": " "{print \$2}" | grep -Ev "^(lo|docker|br-|veth|wg|ifb|myst)" | xargs)
+    echo -e "${YELLOW}Доступные интерфейсы: ${BLUE}$all_ifs${NC}" >&2
+    read -p "Выходной интерфейс [${main_if:-eth0}]: " chosen
+    echo "${chosen:-${main_if:-eth0}}"
+}
+
 # Проверка запуска от root
 if [ "$EUID" -ne 0 ]; then
     echo -e "${RED}Запустите скрипт с правами root${NC}"
@@ -96,14 +118,7 @@ install_deps() {
         echo -e "${RED}Ошибка: Docker или Docker Compose не установлены${NC}"
         exit 1
     fi
-    if ! command -v htpasswd &> /dev/null; then
-        echo -e "${RED}Ошибка: htpasswd не установлен${NC}"
-        exit 1
-    fi
-    if ! command -v ss &> /dev/null; then
-        echo -e "${RED}Ошибка: ss (net-tools) не установлен${NC}"
-        exit 1
-    fi
+
 }
 
 # Функция для генерации bcrypt-хэша
@@ -199,8 +214,8 @@ services:
       - PEERDNS=10.2.0.100
       - INTERNAL_SUBNET=10.10.10.0
       - DNS=10.2.0.100
-      - POSTUP='iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE'
-      - POSTDOWN='iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE'
+      - POSTUP='iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o $host_if -j MASQUERADE'
+      - POSTDOWN='iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o $host_if -j MASQUERADE'
       - ALLOWEDIPS=0.0.0.0/0,::/0
     volumes:
       - ./wireguard:/config
@@ -271,9 +286,6 @@ EOF
             read -p "Порт WireGuard (по умолчанию: 51820): " wg_port
             wg_port=${wg_port:-51820}
             check_port "$wg_port" "udp"
-            read -p "Порт конфигурации WireGuard (по умолчанию: 92820): " wg_config_port
-            wg_config_port=${wg_config_port:-92820}
-            check_port "$wg_config_port" "tcp"
             read -p "Шаблон IP-адресов клиентов (по умолчанию: 10.10.0.x): " wg_default_address
             wg_default_address=${wg_default_address:-10.10.0.x}
             read -p "DNS-сервер по умолчанию (по умолчанию: 10.2.0.100 для AdGuardHome): " wg_default_dns
@@ -342,10 +354,11 @@ services:
     environment:
       - LANG=$lang
       - WG_HOST=$wg_host
+      - WG_DEVICE=eth0
       - PASSWORD_HASH=$wg_hash
       - PORT=$port
       - WG_PORT=$wg_port
-      - WG_CONFIG_PORT=$wg_config_port
+      - WG_CONFIG_PORT=$wg_port
       - WG_DEFAULT_ADDRESS=$wg_default_address
       - WG_DEFAULT_DNS=$wg_default_dns
       - WG_MTU=$wg_mtu
@@ -460,8 +473,7 @@ EOF
             check_port "$wg_port" "udp"
             read -p "Язык интерфейса (en, ru, tr и т.д., по умолчанию: en): " language
             language=${language:-en}
-            read -p "Сетевой интерфейс (по умолчанию: eth0): " wg_device
-            wg_device=${wg_device:-eth0}
+            wg_device=$(select_network_interface)
             read -p "Шаблон IP-адресов клиентов (по умолчанию: 10.10.0.x): " wg_default_address
             wg_default_address=${wg_default_address:-10.10.0.x}
             read -p "DNS-сервер по умолчанию (по умолчанию: 10.2.0.100 для AdGuardHome): " wg_default_dns
@@ -1104,7 +1116,7 @@ case "$1" in
             echo -e "${YELLOW}Для CLI версии смена пароля wg-easy не требуется${NC}"
         fi
         ;;
-    peers) peers ;;
+    peers) manage_peers ;;
     edit) edit ;;
     update) update ;;
     version) version ;;
